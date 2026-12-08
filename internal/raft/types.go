@@ -17,6 +17,8 @@ var (
 	ErrInvalidEntry = errors.New("raft: invalid entry or index range")
 	// ErrCorruptedData is returned when persisted or framed binary data fails validation or CRC checks.
 	ErrCorruptedData = errors.New("raft: corrupted data")
+	// ErrNotLeader is returned when a leader-only operation is submitted to a non-leader node.
+	ErrNotLeader = errors.New("raft: node is not leader")
 )
 
 // NodeID uniquely identifies a node in the cluster.

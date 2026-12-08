@@ -2,14 +2,17 @@ package raft
 
 import "slices"
 
+const defaultMaxSizePerMsg uint64 = 1 << 20 // 1 MiB
+
 // Raft implements the sans-I/O consensus state machine (Peer).
 type Raft struct {
 	id       NodeID
 	voters   []NodeID
 	voterSet map[NodeID]bool
 
-	storage Storage
-	rng     Rand
+	raftLog    *raftLog
+	rng        Rand
+	maxMsgSize uint64
 
 	electionTimeout           int
 	heartbeatTimeout          int
@@ -19,8 +22,6 @@ type Raft struct {
 
 	term          uint64
 	vote          NodeID
-	commit        uint64
-	applied       uint64
 	prevHardState HardState
 
 	role             Role
@@ -28,8 +29,8 @@ type Raft struct {
 	electionElapsed  int
 	heartbeatElapsed int
 
-	votes        map[NodeID]bool
-	recentActive map[NodeID]bool
+	votes map[NodeID]bool
+	prs   map[NodeID]*Progress
 
 	msgs []Message
 }
@@ -44,21 +45,33 @@ func NewRaft(cfg Config) (*Raft, error) {
 	if err != nil {
 		return nil, err
 	}
+	rl, err := newRaftLog(cfg.Storage)
+	if err != nil {
+		return nil, err
+	}
+	if hs.Commit > rl.committed {
+		rl.commitTo(hs.Commit)
+	}
+
+	maxMsgSize := cfg.MaxSizePerMsg
+	if maxMsgSize == 0 {
+		maxMsgSize = defaultMaxSizePerMsg
+	}
 
 	voters, voterSet := normalizePeers(cfg.Peers)
 	r := &Raft{
 		id:               cfg.ID,
 		voters:           voters,
 		voterSet:         voterSet,
-		storage:          cfg.Storage,
+		raftLog:          rl,
 		rng:              cfg.Rand,
+		maxMsgSize:       maxMsgSize,
 		electionTimeout:  cfg.ElectionTick,
 		heartbeatTimeout: cfg.HeartbeatTick,
 		preVote:          cfg.PreVote,
 		checkQuorum:      cfg.CheckQuorum,
 		term:             hs.Term,
 		vote:             hs.Vote,
-		commit:           hs.Commit,
 		prevHardState:    hs,
 		role:             RoleFollower,
 		lead:             None,
@@ -79,8 +92,8 @@ func (r *Raft) Status() Status {
 		Role:    r.role,
 		Term:    r.term,
 		Lead:    r.lead,
-		Commit:  r.commit,
-		Applied: r.applied,
+		Commit:  r.raftLog.committed,
+		Applied: r.raftLog.applied,
 	}
 }
 
@@ -136,6 +149,17 @@ func (r *Raft) Step(msg Message) error {
 			r.broadcastHeartbeat()
 		}
 		return nil
+	case MsgPropose:
+		if r.role != RoleLeader {
+			return ErrNotLeader
+		}
+		if len(msg.Entries) == 0 {
+			return nil
+		}
+		r.appendEntry(msg.Entries...)
+		r.maybeCommit()
+		r.broadcastAppend()
+		return nil
 	}
 
 	// CheckQuorum lease protection: while hearing regularly from a valid leader,
@@ -175,6 +199,14 @@ func (r *Raft) Step(msg Message) error {
 				Term:   r.term,
 				Reject: true,
 			})
+		case MsgAppend:
+			r.send(Message{
+				Type:   MsgAppendResp,
+				To:     msg.From,
+				Term:   r.term,
+				Index:  msg.Index,
+				Reject: true,
+			})
 		case MsgHeartbeat:
 			r.send(Message{
 				Type: MsgHeartbeatResp,
@@ -190,6 +222,10 @@ func (r *Raft) Step(msg Message) error {
 		r.handleRequestVote(msg)
 	case MsgRequestVoteResp:
 		r.handleRequestVoteResp(msg)
+	case MsgAppend:
+		r.handleAppendEntries(msg)
+	case MsgAppendResp:
+		r.handleAppendResp(msg)
 	case MsgHeartbeat:
 		r.handleHeartbeat(msg)
 	case MsgHeartbeatResp:
@@ -198,29 +234,41 @@ func (r *Raft) Step(msg Message) error {
 	return nil
 }
 
-// HasReady reports whether there are pending state changes or outbound messages to persist/send.
+// HasReady reports whether there are pending state changes, entries, or outbound messages.
 func (r *Raft) HasReady() bool {
-	return !r.hardState().Equal(r.prevHardState) || len(r.msgs) > 0
+	return !r.hardState().Equal(r.prevHardState) ||
+		r.raftLog.hasUnstableEntries() ||
+		r.raftLog.hasNextEntries() ||
+		len(r.msgs) > 0
 }
 
-// Ready returns the pending HardState update and outbound messages produced since the last Advance.
+// Ready returns the pending HardState, unstable Entries, CommittedEntries, and outbound Messages.
 func (r *Raft) Ready() Ready {
 	var rd Ready
 	hs := r.hardState()
 	if !hs.Equal(r.prevHardState) {
 		rd.HardState = hs
-		rd.MustSync = hs.Term != r.prevHardState.Term || hs.Vote != r.prevHardState.Vote
 	}
+	rd.Entries = r.raftLog.unstableEntries()
+	rd.CommittedEntries = r.raftLog.nextEntries()
 	if len(r.msgs) > 0 {
 		rd.Messages = slices.Clone(r.msgs)
 	}
+	rd.MustSync = hs.Term != r.prevHardState.Term || hs.Vote != r.prevHardState.Vote || len(rd.Entries) > 0
 	return rd
 }
 
-// Advance notifies Raft that the caller has persisted and dispatched the state in rd.
+// Advance notifies Raft that the caller has persisted, dispatched, and applied the state in rd.
 func (r *Raft) Advance(rd Ready) {
 	if !rd.HardState.IsEmpty() {
 		r.prevHardState = rd.HardState
+	}
+	if len(rd.Entries) > 0 {
+		last := rd.Entries[len(rd.Entries)-1]
+		r.raftLog.stableTo(last.Index, last.Term)
+	}
+	if len(rd.CommittedEntries) > 0 {
+		r.raftLog.appliedTo(rd.CommittedEntries[len(rd.CommittedEntries)-1].Index)
 	}
 	r.msgs = nil
 }
@@ -229,7 +277,7 @@ func (r *Raft) hardState() HardState {
 	return HardState{
 		Term:   r.term,
 		Vote:   r.vote,
-		Commit: r.commit,
+		Commit: r.raftLog.committed,
 	}
 }
 
@@ -241,19 +289,37 @@ func (r *Raft) resetRandomizedElectionTimeout() {
 	r.randomizedElectionTimeout = r.electionTimeout + r.rng.IntN(r.electionTimeout)
 }
 
+func (r *Raft) resetProgress() {
+	lastIdx := r.raftLog.lastIndex()
+	r.prs = make(map[NodeID]*Progress, len(r.voters))
+	for _, id := range r.voters {
+		pr := &Progress{Next: lastIdx + 1}
+		if id == r.id {
+			pr.Match = lastIdx
+			pr.RecentActive = true
+		}
+		r.prs[id] = pr
+	}
+}
+
 func (r *Raft) resetRecentActive() {
-	r.recentActive = make(map[NodeID]bool, len(r.voters))
-	r.recentActive[r.id] = true
+	for _, id := range r.voters {
+		if pr, ok := r.prs[id]; ok {
+			pr.RecentActive = (id == r.id)
+		}
+	}
 }
 
 func (r *Raft) hasQuorumActive() bool {
-	if r.recentActive == nil {
+	if r.prs == nil {
 		return false
 	}
-	r.recentActive[r.id] = true
+	if self, ok := r.prs[r.id]; ok {
+		self.RecentActive = true
+	}
 	active := 0
 	for _, id := range r.voters {
-		if r.recentActive[id] {
+		if pr := r.prs[id]; pr != nil && pr.RecentActive {
 			active++
 		}
 	}
@@ -266,7 +332,7 @@ func (r *Raft) becomeFollower(term uint64, lead NodeID) {
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
 	r.votes = nil
-	r.recentActive = nil
+	r.prs = nil
 	r.resetRandomizedElectionTimeout()
 
 	if term != r.term {
@@ -281,7 +347,7 @@ func (r *Raft) becomePreCandidate() {
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
 	r.votes = make(map[NodeID]bool, len(r.voters))
-	r.recentActive = nil
+	r.prs = nil
 	r.resetRandomizedElectionTimeout()
 }
 
@@ -293,7 +359,7 @@ func (r *Raft) becomeCandidate() {
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
 	r.votes = make(map[NodeID]bool, len(r.voters))
-	r.recentActive = nil
+	r.prs = nil
 	r.resetRandomizedElectionTimeout()
 }
 
@@ -303,8 +369,51 @@ func (r *Raft) becomeLeader() {
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
 	r.votes = nil
-	r.resetRecentActive()
-	r.broadcastHeartbeat()
+	r.resetProgress()
+
+	// Append an empty no-op entry in the new term so entries from prior terms
+	// can be committed indirectly once this no-op reaches a majority (Figure 8).
+	r.appendEntry(Entry{Type: EntryNoOp})
+	r.maybeCommit()
+	r.broadcastAppend()
+}
+
+func (r *Raft) appendEntry(ents ...Entry) {
+	lastIdx := r.raftLog.lastIndex()
+	prepared := make([]Entry, len(ents))
+	for i, e := range ents {
+		prepared[i] = e.Clone()
+		prepared[i].Term = r.term
+		prepared[i].Index = lastIdx + 1 + uint64(i)
+	}
+	newLast := r.raftLog.append(prepared...)
+	if pr := r.prs[r.id]; pr != nil {
+		pr.maybeUpdate(newLast)
+	}
+}
+
+func (r *Raft) maybeCommit() bool {
+	if len(r.voters) == 0 || r.prs == nil {
+		return false
+	}
+	matches := make([]uint64, len(r.voters))
+	for i, id := range r.voters {
+		if pr := r.prs[id]; pr != nil {
+			matches[i] = pr.Match
+		}
+	}
+	slices.Sort(matches)
+	mci := matches[len(matches)-r.quorum()]
+	if mci <= r.raftLog.committed {
+		return false
+	}
+	// Figure 8 rule: leader only commits entries from its own current term.
+	term, err := r.raftLog.term(mci)
+	if err != nil || term != r.term {
+		return false
+	}
+	r.raftLog.commitTo(mci)
+	return true
 }
 
 func (r *Raft) campaign() {
@@ -362,16 +471,54 @@ func (r *Raft) startElection() {
 	}
 }
 
+func (r *Raft) broadcastAppend() {
+	for _, peer := range r.voters {
+		if peer == r.id {
+			continue
+		}
+		r.sendAppend(peer)
+	}
+}
+
+func (r *Raft) sendAppend(to NodeID) {
+	pr := r.prs[to]
+	if pr == nil || to == r.id {
+		return
+	}
+	prevIdx := pr.Next - 1
+	prevTerm, err := r.raftLog.term(prevIdx)
+	if err != nil {
+		return
+	}
+	ents, err := r.raftLog.entries(pr.Next, r.maxMsgSize)
+	if err != nil {
+		return
+	}
+	r.send(Message{
+		Type:    MsgAppend,
+		To:      to,
+		Term:    r.term,
+		Index:   prevIdx,
+		LogTerm: prevTerm,
+		Entries: ents,
+		Commit:  r.raftLog.committed,
+	})
+}
+
 func (r *Raft) broadcastHeartbeat() {
 	for _, peer := range r.voters {
 		if peer == r.id {
 			continue
 		}
+		var commit uint64
+		if pr := r.prs[peer]; pr != nil {
+			commit = min(pr.Match, r.raftLog.committed)
+		}
 		r.send(Message{
 			Type:   MsgHeartbeat,
 			To:     peer,
 			Term:   r.term,
-			Commit: r.commit,
+			Commit: commit,
 		})
 	}
 }
@@ -454,6 +601,111 @@ func (r *Raft) handleRequestVoteResp(msg Message) {
 	}
 }
 
+func (r *Raft) handleAppendEntries(msg Message) {
+	if r.role != RoleFollower {
+		r.becomeFollower(msg.Term, msg.From)
+	} else {
+		r.lead = msg.From
+		r.electionElapsed = 0
+	}
+
+	if msg.Index < r.raftLog.committed && msg.Index+uint64(len(msg.Entries)) <= r.raftLog.committed {
+		r.send(Message{
+			Type:   MsgAppendResp,
+			To:     msg.From,
+			Term:   r.term,
+			Index:  r.raftLog.committed,
+			Reject: false,
+		})
+		return
+	}
+
+	if lastNew, ok := r.raftLog.maybeAppend(msg.Index, msg.LogTerm, msg.Commit, msg.Entries...); ok {
+		r.send(Message{
+			Type:   MsgAppendResp,
+			To:     msg.From,
+			Term:   r.term,
+			Index:  lastNew,
+			Reject: false,
+		})
+		return
+	}
+
+	lastIdx := r.raftLog.lastIndex()
+	if msg.Index > lastIdx {
+		r.send(Message{
+			Type:          MsgAppendResp,
+			To:            msg.From,
+			Term:          r.term,
+			Index:         msg.Index,
+			Reject:        true,
+			ConflictTerm:  0,
+			ConflictIndex: lastIdx + 1,
+		})
+		return
+	}
+
+	conflictTerm, _ := r.raftLog.term(msg.Index)
+	conflictIndex := r.raftLog.findFirstIndexOfTerm(conflictTerm, msg.Index)
+	r.send(Message{
+		Type:          MsgAppendResp,
+		To:            msg.From,
+		Term:          r.term,
+		Index:         msg.Index,
+		Reject:        true,
+		ConflictTerm:  conflictTerm,
+		ConflictIndex: conflictIndex,
+	})
+}
+
+func (r *Raft) handleAppendResp(msg Message) {
+	if r.role != RoleLeader {
+		return
+	}
+	pr := r.prs[msg.From]
+	if pr == nil {
+		return
+	}
+	pr.RecentActive = true
+
+	if !msg.Reject {
+		if pr.maybeUpdate(msg.Index) {
+			if r.maybeCommit() {
+				r.broadcastAppend()
+			}
+		}
+		if pr.Next <= r.raftLog.lastIndex() {
+			r.sendAppend(msg.From)
+		}
+		return
+	}
+
+	// Ignore stale reject responses for already-matched prefixes.
+	if msg.Index < pr.Match || (pr.Match > 0 && msg.Index == pr.Match) {
+		return
+	}
+
+	var next uint64
+	if msg.ConflictTerm == 0 {
+		next = msg.ConflictIndex
+	} else if lastOfTerm, ok := r.raftLog.findLastIndexOfTerm(msg.ConflictTerm); ok {
+		next = lastOfTerm + 1
+	} else {
+		next = msg.ConflictIndex
+	}
+
+	minNext := max(uint64(1), pr.Match+1)
+	maxNext := r.raftLog.lastIndex() + 1
+	if next < minNext {
+		next = minNext
+	}
+	if next > maxNext {
+		next = maxNext
+	}
+	pr.Next = next
+	r.sendAppend(msg.From)
+}
+
 func (r *Raft) handleHeartbeat(msg Message) {
 	if r.role != RoleFollower {
 		r.becomeFollower(msg.Term, msg.From)
@@ -461,6 +713,7 @@ func (r *Raft) handleHeartbeat(msg Message) {
 		r.lead = msg.From
 		r.electionElapsed = 0
 	}
+	r.raftLog.commitTo(min(msg.Commit, r.raftLog.lastIndex()))
 	r.send(Message{
 		Type: MsgHeartbeatResp,
 		To:   msg.From,
@@ -469,11 +722,16 @@ func (r *Raft) handleHeartbeat(msg Message) {
 }
 
 func (r *Raft) handleHeartbeatResp(msg Message) {
-	if r.role == RoleLeader && r.voterSet[msg.From] {
-		if r.recentActive == nil {
-			r.resetRecentActive()
-		}
-		r.recentActive[msg.From] = true
+	if r.role != RoleLeader {
+		return
+	}
+	pr := r.prs[msg.From]
+	if pr == nil {
+		return
+	}
+	pr.RecentActive = true
+	if pr.Match < r.raftLog.lastIndex() {
+		r.sendAppend(msg.From)
 	}
 }
 
@@ -493,15 +751,7 @@ func (r *Raft) tallyVotes() (granted, rejected int) {
 }
 
 func (r *Raft) lastIndexAndTerm() (uint64, uint64) {
-	lastIdx, err := r.storage.LastIndex()
-	if err != nil {
-		return 0, 0
-	}
-	lastTerm, err := r.storage.Term(lastIdx)
-	if err != nil {
-		return 0, 0
-	}
-	return lastIdx, lastTerm
+	return r.raftLog.lastIndex(), r.raftLog.lastTerm()
 }
 
 func (r *Raft) isUpToDate(candidateTerm, candidateIndex uint64) bool {

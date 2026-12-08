@@ -80,6 +80,7 @@ type Cluster struct {
 	storages  map[raft.NodeID]raft.Storage
 	factories map[raft.NodeID]NodeFactory
 	crashed   map[raft.NodeID]bool
+	applied   map[raft.NodeID][]raft.Entry
 
 	trace    []TraceEvent
 	checkers []InvariantChecker
@@ -107,6 +108,7 @@ func NewCluster(cfg ClusterConfig) *Cluster {
 		storages:     make(map[raft.NodeID]raft.Storage),
 		factories:    make(map[raft.NodeID]NodeFactory),
 		crashed:      make(map[raft.NodeID]bool),
+		applied:      make(map[raft.NodeID][]raft.Entry),
 	}
 }
 
@@ -157,6 +159,31 @@ func (c *Cluster) NodeIDs() []raft.NodeID { return slices.Clone(c.nodeIDs) }
 // Trace returns a copy of all recorded simulation trace events.
 func (c *Cluster) Trace() []TraceEvent { return slices.Clone(c.trace) }
 
+// AppliedEntries returns a deep copy of all entries applied on node id since its last start/restart.
+func (c *Cluster) AppliedEntries(id raft.NodeID) []raft.Entry {
+	ents := c.applied[id]
+	if len(ents) == 0 {
+		return nil
+	}
+	out := make([]raft.Entry, len(ents))
+	for i, e := range ents {
+		out[i] = e.Clone()
+	}
+	return out
+}
+
+// Propose submits a normal client command directly to leaderID.
+func (c *Cluster) Propose(leaderID raft.NodeID, data []byte) error {
+	return c.InjectMessage(raft.Message{
+		Type: raft.MsgPropose,
+		To:   leaderID,
+		Entries: []raft.Entry{{
+			Type: raft.EntryNormal,
+			Data: slices.Clone(data),
+		}},
+	})
+}
+
 // AddInvariant registers an InvariantChecker evaluated at the end of every Tick.
 func (c *Cluster) AddInvariant(fn InvariantChecker) {
 	if fn != nil {
@@ -193,6 +220,7 @@ func (c *Cluster) Restart(id raft.NodeID) {
 		return
 	}
 	c.crashed[id] = false
+	c.applied[id] = nil
 	c.nodes[id] = factory(id, c.storages[id], c.nextSubRNG())
 	c.recordTrace(TraceEvent{
 		At:   c.clock.Now(),
@@ -323,6 +351,13 @@ func (c *Cluster) drainReady(id raft.NodeID) error {
 				Index:   msg.Index,
 			})
 			c.net.Send(msg)
+		}
+		for _, e := range rd.CommittedEntries {
+			wantIndex := uint64(len(c.applied[id])) + 1
+			if e.Index != wantIndex {
+				return fmt.Errorf("sim: node %d applied out-of-order entry index %d (want %d)", id, e.Index, wantIndex)
+			}
+			c.applied[id] = append(c.applied[id], e.Clone())
 		}
 		node.Advance(rd)
 	}

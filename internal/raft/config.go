@@ -21,6 +21,8 @@ type Config struct {
 	PreVote bool
 	// CheckQuorum enables leader quorum checking and follower vote lease protection.
 	CheckQuorum bool
+	// MaxSizePerMsg limits the total encoded byte size of entries in a single MsgAppend (default 1 MiB).
+	MaxSizePerMsg uint64
 	// Storage provides durable HardState and log metadata.
 	Storage Storage
 	// Rand provides deterministic or production randomness for election timeout jitter.
