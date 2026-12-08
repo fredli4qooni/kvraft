@@ -63,12 +63,14 @@ type ClusterConfig struct {
 	Seed         int64
 	TickInterval time.Duration
 	Network      NetworkConfig
+	DisableTrace bool
 }
 
 // Cluster orchestrates multiple sans-I/O Peers in a single-threaded deterministic event loop.
 type Cluster struct {
 	seed         int64
 	tickInterval time.Duration
+	disableTrace bool
 	clock        *SimClock
 	net          *SimNet
 	rng          *rand.Rand
@@ -97,6 +99,7 @@ func NewCluster(cfg ClusterConfig) *Cluster {
 	return &Cluster{
 		seed:         cfg.Seed,
 		tickInterval: tickInterval,
+		disableTrace: cfg.DisableTrace,
 		clock:        clock,
 		net:          NewSimNet(cfg.Network, clock, netRNG),
 		rng:          rootRNG,
@@ -161,6 +164,12 @@ func (c *Cluster) AddInvariant(fn InvariantChecker) {
 	}
 }
 
+func (c *Cluster) recordTrace(ev TraceEvent) {
+	if !c.disableTrace {
+		c.trace = append(c.trace, ev)
+	}
+}
+
 // Crash marks node id as crashed so it stops ticking and drops incoming messages until Restart.
 func (c *Cluster) Crash(id raft.NodeID) {
 	if _, ok := c.nodes[id]; !ok {
@@ -170,7 +179,7 @@ func (c *Cluster) Crash(id raft.NodeID) {
 		return
 	}
 	c.crashed[id] = true
-	c.trace = append(c.trace, TraceEvent{
+	c.recordTrace(TraceEvent{
 		At:   c.clock.Now(),
 		Kind: TraceCrash,
 		From: id,
@@ -185,7 +194,7 @@ func (c *Cluster) Restart(id raft.NodeID) {
 	}
 	c.crashed[id] = false
 	c.nodes[id] = factory(id, c.storages[id], c.nextSubRNG())
-	c.trace = append(c.trace, TraceEvent{
+	c.recordTrace(TraceEvent{
 		At:   c.clock.Now(),
 		Kind: TraceRestart,
 		From: id,
@@ -201,7 +210,7 @@ func (c *Cluster) InjectMessage(msg raft.Message) error {
 	if c.crashed[msg.To] {
 		return fmt.Errorf("sim: target node %d is crashed", msg.To)
 	}
-	c.trace = append(c.trace, TraceEvent{
+	c.recordTrace(TraceEvent{
 		At:      c.clock.Now(),
 		Kind:    TraceDeliver,
 		From:    msg.From,
@@ -227,7 +236,7 @@ func (c *Cluster) Tick() error {
 		if !ok || c.crashed[msg.To] {
 			continue
 		}
-		c.trace = append(c.trace, TraceEvent{
+		c.recordTrace(TraceEvent{
 			At:      now,
 			Kind:    TraceDeliver,
 			From:    msg.From,
@@ -248,7 +257,7 @@ func (c *Cluster) Tick() error {
 		if c.crashed[id] {
 			continue
 		}
-		c.trace = append(c.trace, TraceEvent{
+		c.recordTrace(TraceEvent{
 			At:   now,
 			Kind: TraceTick,
 			From: id,
@@ -304,7 +313,7 @@ func (c *Cluster) drainReady(id raft.NodeID) error {
 			}
 		}
 		for _, msg := range rd.Messages {
-			c.trace = append(c.trace, TraceEvent{
+			c.recordTrace(TraceEvent{
 				At:      now,
 				Kind:    TraceSend,
 				From:    msg.From,
